@@ -1,0 +1,4 @@
+openai
+nltk
+tqdm
+pyyaml

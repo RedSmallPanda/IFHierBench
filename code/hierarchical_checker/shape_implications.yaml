@@ -1,0 +1,237 @@
+# =====================================================================
+# Physical feasibility rules (Path Y, trimmed 2026-04-20)
+# =====================================================================
+# After adopting the IFBench-style pairwise conflict matrix in
+# `constraint_conflicts.py`, this file is deliberately shrunk to ONLY
+# physical / hard feasibility rules — i.e. checks that catch
+# mathematically impossible states, not semantic conflicts.
+#
+# Rule format:
+#   - id: short stable identifier
+#     kind: which Shape kind this applies to
+#     when: Python expression over `s` (the Shape) and `p` (proposed
+#           param dict for the candidate). If `when` evaluates True and
+#           `check` evaluates False, the candidate is rejected.
+#     check: Python expression that must be True for the candidate.
+#     reason: human-readable explanation (goes into sampler trace)
+#
+# Anything removed from the pre-Path-Y version is either:
+#   (a) now handled by pairwise conflict (see constraint_conflicts.py), or
+#   (b) left to conservative sample_param ranges to avoid naturally.
+# =====================================================================
+
+rules:
+
+  # ---------- string: equals / value_set lock out everything ----------
+  - id: equals_locks_everything
+    kind: string
+    when: "s.equals is not None"
+    check: "False"
+    reason: "equals is set; no other string constraint can be added"
+
+  - id: value_set_locks_everything
+    kind: string
+    when: "s.value_set is not None"
+    check: "False"
+    reason: "value_set is set; no other string constraint can be added"
+
+  - id: value_set_locks_identifier
+    kind: identifier
+    when: "s.value_set is not None"
+    check: "False"
+    reason: "identifier value_set is set; no other identifier constraint can be added"
+
+  - id: equals_locks_identifier
+    kind: identifier
+    when: "s.equals is not None"
+    check: "False"
+    reason: "identifier equals is set; no other identifier constraint can be added"
+
+  - id: value_set_locks_number
+    kind: number
+    when: "s.value_set is not None"
+    check: "False"
+    reason: "number value_set is set; no other number constraint can be added"
+
+  - id: equals_locks_number
+    kind: number
+    when: "s.equals is not None"
+    check: "False"
+    reason: "number equals is set; no other number constraint can be added"
+
+  # ---------- string: case mutex (field-level, not constraint-level) ----------
+  - id: case_mutex
+    kind: string
+    when: "s.case is not None and p.get('case') is not None and p['case'] != s.case"
+    check: "False"
+    reason: "case already set to opposite value"
+
+  - id: upper_vs_lowercase_in_required
+    kind: string
+    when: "s.case == 'upper' and p.get('substrings') is not None"
+    check: "all(x == x.upper() for x in p['substrings'])"
+    reason: "required substring has lowercase letters but case=upper"
+
+  - id: lower_vs_uppercase_in_required
+    kind: string
+    when: "s.case == 'lower' and p.get('substrings') is not None"
+    check: "all(x == x.lower() for x in p['substrings'])"
+    reason: "required substring has uppercase letters but case=lower"
+
+  # ---------- string: no_commas vs substring with comma ----------
+  - id: no_comma_vs_substring
+    kind: string
+    when: "s.no_commas and p.get('substrings') is not None"
+    check: "all(',' not in x for x in p['substrings'])"
+    reason: "required substring contains comma but no-comma rule is active"
+
+  # ---------- string: hard length budget — required anchored text fits ----------
+  - id: length_residual_positive
+    kind: string
+    when: "p.get('length_max') is not None"
+    check: |
+      p['length_max'] >= (
+        len(s.prefix or '') + len(s.suffix or '') + len(s.end_phrase or '')
+        + sum(len(x) for x in s.required_substrings)
+      )
+    reason: "length_max smaller than required prefix/suffix/substring total"
+
+  - id: prefix_fits_length
+    kind: string
+    when: "s.length_max is not None and p.get('prefix') is not None"
+    check: |
+      s.length_max >= (
+        len(p['prefix']) + len(s.suffix or '') + len(s.end_phrase or '')
+        + sum(len(x) for x in s.required_substrings)
+      )
+    reason: "proposed prefix would exceed remaining length budget"
+
+  - id: suffix_fits_length
+    kind: string
+    when: "s.length_max is not None and p.get('suffix') is not None"
+    check: |
+      s.length_max >= (
+        len(s.prefix or '') + len(p['suffix'])
+        + sum(len(x) for x in s.required_substrings)
+      )
+    reason: "proposed suffix would exceed remaining length budget"
+
+  - id: substrings_fit_length
+    kind: string
+    when: "s.length_max is not None and p.get('substrings') is not None"
+    check: |
+      s.length_max >= (
+        len(s.prefix or '') + len(s.suffix or '') + len(s.end_phrase or '')
+        + sum(len(x) for x in s.required_substrings)
+        + sum(len(x) for x in p['substrings'])
+        + sum(len(x) for x in s.required_keywords)
+      )
+    reason: "proposed substring list exceeds remaining length budget"
+
+  # ---------- string: keyword_frequency physical budget ----------
+  - id: keyword_frequency_length_fit
+    kind: string
+    when: "s.length_max is not None and p.get('frequency_specs') is not None"
+    check: |
+      s.length_max >= (
+        len(s.prefix or '') + len(s.suffix or '') + len(s.end_phrase or '')
+        + sum(len(x) for x in s.required_substrings)
+        + sum(len(word) * n for word, (rel, n) in s.keyword_frequency.items() if rel in ('eq','at_least'))
+        + sum(len(w) * n for (w, rel, n) in p['frequency_specs'] if rel in ('eq','at_least'))
+      )
+    reason: "keyword_frequency minimum length exceeds length_max"
+
+  - id: keyword_frequency_vs_forbidden
+    kind: string
+    when: "p.get('frequency_specs') is not None"
+    check: "all(w not in set(s.forbidden_substrings) for (w, _, _) in p['frequency_specs'])"
+    reason: "keyword_frequency word is in forbidden_substrings"
+
+  - id: keyword_frequency_vs_num_words
+    kind: string
+    when: "s.word_count_max is not None and p.get('frequency_specs') is not None"
+    check: "sum(n for (_w, rel, n) in p['frequency_specs'] if rel in ('eq','at_least')) <= s.word_count_max"
+    reason: "keyword_frequency minimum occurrences exceed word_count_max"
+
+  - id: num_words_vs_keyword_frequency
+    kind: string
+    when: "p.get('word_count_max') is not None and s.keyword_frequency"
+    check: "sum(n for (_w, (rel, n)) in s.keyword_frequency.items() if rel in ('eq','at_least')) <= p['word_count_max']"
+    reason: "proposed word_count_max undercuts existing keyword_frequency minimum"
+
+  - id: forbidden_vs_keyword_frequency
+    kind: string
+    when: "p.get('forbidden') is not None and s.keyword_frequency"
+    check: "all(w not in set(s.keyword_frequency.keys()) for w in p['forbidden'])"
+    reason: "proposed forbidden word is already required by keyword_frequency"
+
+  - id: forbidden_vs_required_substrings
+    kind: string
+    when: "p.get('forbidden') is not None and s.required_substrings"
+    check: "all(w not in set(s.required_substrings) for w in p['forbidden'])"
+    reason: "proposed forbidden word is already required (required_substrings)"
+
+  - id: forbidden_vs_prefix_suffix
+    kind: string
+    when: "p.get('forbidden') is not None"
+    check: |
+      all(
+        (not s.prefix or w not in s.prefix)
+        and (not s.suffix or w not in s.suffix)
+        and (not s.end_phrase or w not in s.end_phrase)
+        for w in p['forbidden']
+      )
+    reason: "proposed forbidden word appears in prefix/suffix/end_phrase"
+
+  # ---------- number ----------
+  - id: int_vs_decimal_places
+    kind: number
+    when: "s.is_int is True and p.get('decimal_places_min') is not None and p['decimal_places_min'] >= 1"
+    check: "False"
+    reason: "integer_only incompatible with decimal_places >= 1"
+
+  - id: range_overlap
+    kind: number
+    when: "s.value_min is not None and p.get('value_max') is not None"
+    check: "p['value_max'] >= s.value_min"
+    reason: "proposed value_max < existing value_min"
+
+  - id: int_requires_int_bounds
+    kind: number
+    when: "s.is_int is True and p.get('value_min') is not None"
+    check: "float(p['value_min']).is_integer()"
+    reason: "integer_only active but proposed value_min is not integer"
+
+  # ---------- object ----------
+  - id: object_key_budget
+    kind: object
+    when: "s.n_keys_max is not None and p.get('required_keys') is not None"
+    check: "len(set(s.required_keys) | set(p['required_keys'])) <= s.n_keys_max"
+    reason: "required_keys union exceeds n_keys_max"
+
+  - id: object_key_forbid_require_disjoint
+    kind: object
+    when: "p.get('required_keys') is not None"
+    check: "not (set(p['required_keys']) & set(s.forbidden_keys))"
+    reason: "required_keys intersects forbidden_keys"
+
+  # ---------- array ----------
+  - id: array_length_monotone
+    kind: array
+    when: "s.length_min is not None and p.get('length_max') is not None"
+    check: "p['length_max'] >= s.length_min"
+    reason: "array length_max would undercut existing length_min"
+
+  # ---------- markdown ----------
+  - id: markdown_code_block_range
+    kind: markdown
+    when: "s.code_block_count_min is not None and p.get('code_block_count_max') is not None"
+    check: "p['code_block_count_max'] >= s.code_block_count_min"
+    reason: "code_block_count_max would undercut existing min"
+
+  # ---------- labeled ----------
+  - id: labeled_section_budget
+    kind: labeled
+    when: "s.section_count_max is not None and p.get('required_labels') is not None"
+    check: "len(set(s.required_labels) | set(p['required_labels'])) <= s.section_count_max"
+    reason: "required_labels union exceeds section_count_max"

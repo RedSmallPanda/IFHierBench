@@ -1,0 +1,821 @@
+# =====================================================================
+# IFHierBench — Format Specification (single source of truth)
+# =====================================================================
+# Model:
+#   format -> own_constraints (checks on this format itself)
+#          -> elements        (sub-structure to drill into, with selector)
+#                            -> child_format (recursive; terminal: string|identifier|number|boolean)
+#
+# Sampler walks top-down:
+#   1. pick root format
+#   2. pick k own_constraints; draw params; check numeric budget
+#   3. pick m elements; for each: pick selector + child_format; recurse with
+#      deducted budget and propagated alias
+#   4. render prompt: concatenate templates with alias substitution
+#
+# Alias system (keeps prompts unambiguous):
+#   - depth 0:       "the JSON" / "your JSON response"            (format.alias_root)
+#   - depth 1-2:     literal ("the value at key 'bio'")           (element.alias_templates)
+#   - same-target follow-up: pronoun ("it", "that value")         (pronoun_templates)
+#   - depth >= 3:    short_code ("(call it A)"; then use "A")     (sampler-injected)
+#
+# Constraint IDs map 1:1 to existing checkers in hierarchical_checker/checkers.
+# Each constraint lists 2-3 template variants; sampler picks one per prompt.
+#
+# The 25 IFEval canonical instructions all appear under `string`
+# (see ifeval_coverage map at bottom) — this benchmark strictly extends IFEval.
+# =====================================================================
+
+
+formats:
+
+  # ==================================================================
+  # JSON
+  # ==================================================================
+  json:
+    description: "JSON object or JSON array as the response format."
+    format_prompt:
+      - "Respond in JSON format."
+      - "Your answer must be valid JSON."
+      - "Output your response as a valid JSON {object_or_array}."
+    alias_root:
+      - "the JSON response"
+      - "your JSON response"
+      - "the JSON"
+
+    own_constraints:
+
+      has_keys:
+        params:
+          keys: "list_of_str"
+        applies_when:
+          root_type: "object"
+        templates:
+          - "{alias} must have the following keys: {keys|join_quoted}."
+          - "Include these keys in {alias}: {keys|join_quoted}."
+          - "{alias} must contain the keys {keys|join_quoted}."
+
+      key_count:
+        params:
+          count: "int"
+          relation: "enum[eq|at_least|at_most]"
+        applies_when:
+          root_type: "object"
+        templates:
+          - "{alias} must have {relation} {count} top-level keys."
+          - "Use {relation} {count} keys at the root of {alias}."
+          - "{alias} should contain {relation} {count} keys."
+
+      array_length:
+        params:
+          length: "int"
+          relation: "enum[eq|at_least|at_most]"
+        applies_when:
+          root_type: "array"
+        templates:
+          - "{alias} must have {relation} {length} elements."
+          - "The array must contain {relation} {length} items."
+          - "Include {relation} {length} entries in {alias}."
+
+    elements:
+
+      value:
+        description: "A value inside the JSON, reached by key / index / path."
+        selector_params:
+          one_of:
+            - {key: "str"}
+            - {index: "int"}
+            - {path: "str"}
+        child_formats: [json, list, markdown, labeled, string, number, boolean]
+        alias_templates:
+          key:
+            - "the value at key '{key}'"
+            - "the '{key}' field"
+            - "'{key}'"
+          index:
+            - "the element at index {index}"
+            - "item {index} of the array"
+          path:
+            - "the value at path '{path}'"
+        alias_intro_templates:
+          - "{alias} must be {child_format|article}."
+          - "{alias} is required to be {child_format|article}."
+          - "Set {alias} to {child_format|article}."
+        pronoun_templates: ["it", "that value"]
+
+      each_key_name:
+        description: "For-each iteration over the object's key names."
+        for_each: true
+        child_formats: [identifier]
+        alias_templates:
+          - "each key name in {parent_alias}"
+          - "every top-level key"
+          - "each key of the JSON object"
+
+      each_array_item:
+        description: "For-each iteration over elements of a JSON array."
+        for_each: true
+        applies_when:
+          root_type: "array"
+        child_formats: [json, list, markdown, labeled, string, number, boolean]
+        alias_templates:
+          - "each element of {parent_alias}"
+          - "every item in the array"
+          - "each entry"
+        alias_intro_templates:
+          - "{alias} must be {child_format|article}."
+          - "Every such element must be {child_format|article}."
+
+
+  # ==================================================================
+  # LIST (bulleted / numbered text list)
+  # ==================================================================
+  list:
+    description: "A textual list (bulleted, numbered, or plain)."
+    format_prompt:
+      - "Respond as a {style} list."
+      - "Format your answer as a list with one item per line."
+      - "Produce a list where each line is one item."
+    alias_root:
+      - "the list"
+      - "your list response"
+      - "the response list"
+
+    own_constraints:
+
+      item_count:
+        params:
+          count: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain {relation} {count} items."
+          - "Include {relation} {count} items in {alias}."
+          - "{alias} should have {relation} {count} entries."
+
+      items_unique:
+        params: {}
+        templates:
+          - "All items in {alias} must be unique."
+          - "No item in {alias} may repeat."
+
+      style:
+        params:
+          style: "enum[bullet|numbered|any]"
+        templates:
+          - "Use a {style} list for {alias}."
+          - "Format {alias} as a {style}-style list."
+
+    elements:
+
+      item:
+        description: "A single list item, by index or for-each."
+        selector_params:
+          one_of:
+            - {index: "int"}
+            - {for_each: true}
+        # NOTE: json deliberately excluded — JSON arrays go through
+        # formats.json + each_array_item, not through list + item(json).
+        child_formats: [list, markdown, labeled, string, number, boolean]
+        alias_templates:
+          index:
+            - "the {index|ordinal} item of {parent_alias}"
+            - "item #{index} of the list"
+            - "the list entry at position {index}"
+          for_each:
+            - "each item of {parent_alias}"
+            - "every list entry"
+            - "each element of the list"
+        alias_intro_templates:
+          - "{alias} must be {child_format|article}."
+          - "{alias} is required to be {child_format|article}."
+        pronoun_templates: ["it", "that item"]
+
+
+  # ==================================================================
+  # MARKDOWN
+  # ==================================================================
+  markdown:
+    description: "Markdown-formatted response with headings / lists / code."
+    format_prompt:
+      - "Format your response as Markdown."
+      - "Use Markdown formatting in your answer."
+      - "Respond using Markdown syntax."
+    alias_root:
+      - "the Markdown response"
+      - "your response"
+      - "the document"
+
+    own_constraints:
+
+      heading_count:
+        params:
+          count: "int"
+          relation: "enum[eq|at_least|at_most]"
+          level: "int?"
+        templates:
+          - "{alias} must include {relation} {count} headings{level_suffix}."
+          - "Use {relation} {count}{level_suffix} headings in {alias}."
+          - "{alias} should contain {relation} {count} headings{level_suffix}."
+
+      has_heading:
+        params:
+          heading_text: "str"
+          level: "int?"
+        templates:
+          - "{alias} must include a{level_suffix} heading titled \"{heading_text}\"."
+          - "Include a{level_suffix} heading \"{heading_text}\" in {alias}."
+          - "{alias} should have a{level_suffix} heading: \"{heading_text}\"."
+
+      has_code_block:
+        params:
+          language: "str?"
+          count: "int?"
+        templates:
+          - "{alias} must contain a {language|default(code)} code block."
+          - "Include a fenced {language|default(code)} block in {alias}."
+          - "{alias} should have {count|default(at least one)} {language} code block(s)."
+
+    elements:
+
+      section:
+        description: "Content under a specific heading."
+        selector_params:
+          one_of:
+            - {heading_text: "str"}
+            - {for_each_heading: true}
+        child_formats: [json, list, markdown, labeled, string]
+        alias_templates:
+          heading_text:
+            - "the section under the heading \"{heading_text}\""
+            - "the content under \"{heading_text}\""
+            - "the \"{heading_text}\" section"
+          for_each_heading:
+            - "each section of {parent_alias}"
+            - "every section"
+        alias_intro_templates:
+          - "{alias} must be {child_format|article}."
+        pronoun_templates: ["it", "that section"]
+
+      code_block:
+        description: "A fenced code block's content."
+        selector_params:
+          one_of:
+            - {index: "int"}
+            - {language: "str"}
+            - {for_each: true}
+        child_formats: [json, list, labeled, string]
+        alias_templates:
+          index:
+            - "the {index|ordinal} code block in {parent_alias}"
+            - "code block #{index}"
+          language:
+            - "the {language} code block"
+            - "the fenced {language} block"
+          for_each:
+            - "each code block"
+            - "every fenced code block"
+        alias_intro_templates:
+          - "{alias} must contain {child_format|article}."
+          - "The content of {alias} must be {child_format|article}."
+
+      heading:
+        description: "Heading text (not body)."
+        for_each: true
+        child_formats: [string]
+        alias_templates:
+          - "each heading in {parent_alias}"
+          - "every heading"
+
+
+  # ==================================================================
+  # LABELED ("Pros: ... Cons: ..." style)
+  # ==================================================================
+  labeled:
+    description: "Response using labeled sections (Label: body pairs)."
+    format_prompt:
+      - "Respond using labeled sections."
+      - "Structure your answer as Label: content pairs."
+      - "Use labeled sections in the form 'Label: body'."
+    alias_root:
+      - "the labeled response"
+      - "your response"
+      - "the response"
+
+    own_constraints:
+
+      has_labels:
+        params:
+          labels: "list_of_str"
+        templates:
+          - "{alias} must include the labels: {labels|join_quoted}."
+          - "Include these labeled sections in {alias}: {labels|join_quoted}."
+          - "{alias} must contain sections labeled {labels|join_quoted}."
+
+      section_count:
+        params:
+          count: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain {relation} {count} labeled sections."
+          - "Use {relation} {count} labels in {alias}."
+
+    elements:
+
+      body:
+        description: "Content under a specific label."
+        selector_params:
+          one_of:
+            - {label: "str"}
+            - {for_each: true}
+        child_formats: [json, list, markdown, labeled, string]
+        alias_templates:
+          label:
+            - "the content under label '{label}'"
+            - "the '{label}' section"
+            - "what follows '{label}:'"
+          for_each:
+            - "each labeled section in {parent_alias}"
+            - "every section body"
+        alias_intro_templates:
+          - "{alias} must be {child_format|article}."
+        pronoun_templates: ["it", "that section"]
+
+      each_label:
+        description: "For-each iteration over label names."
+        for_each: true
+        child_formats: [identifier]
+        alias_templates:
+          - "each label name"
+          - "every label in {parent_alias}"
+
+
+  # ==================================================================
+  # STRING (terminal leaf — natural language)
+  # ==================================================================
+  string:
+    description: "Free-form natural-language text (terminal leaf)."
+    format_prompt: []
+    alias_root: ["the string", "the text"]
+
+    own_constraints:
+
+      # -------- length / identity --------
+      string_length:
+        params:
+          min: "int?"
+          max: "int?"
+        templates:
+          - "{alias} must be between {min} and {max} characters long."
+          - "Keep {alias} within {min}-{max} characters."
+          - "The length of {alias} must be between {min} and {max} characters."
+
+      matches_regex:
+        params:
+          pattern: "str"
+        templates:
+          - "{alias} must match the regular expression /{pattern}/."
+          - "{alias} is required to match the pattern /{pattern}/."
+
+      equals:
+        params:
+          expected: "str"
+        templates:
+          - "{alias} must be exactly \"{expected}\"."
+          - "Set {alias} to \"{expected}\"."
+
+      value_in_set:
+        params:
+          values: "list_of_str"
+        templates:
+          - "{alias} must be one of: {values|join_quoted}."
+          - "Choose {alias} from {values|join_quoted}."
+
+      # -------- substring --------
+      contains:
+        params:
+          substring: "str"
+        templates:
+          - "{alias} must contain the text \"{substring}\"."
+          - "Include \"{substring}\" somewhere in {alias}."
+
+      not_contains:
+        params:
+          substring: "str"
+        templates:
+          - "{alias} must not contain \"{substring}\"."
+          - "Do not include \"{substring}\" in {alias}."
+
+      starts_with:
+        params:
+          prefix: "str"
+        templates:
+          - "{alias} must start with \"{prefix}\"."
+          - "Begin {alias} with \"{prefix}\"."
+
+      ends_with:
+        params:
+          suffix: "str"
+        templates:
+          - "{alias} must end with \"{suffix}\"."
+          - "Finish {alias} with \"{suffix}\"."
+
+      # -------- text-flow (prose-level) --------
+      num_words:
+        params:
+          num_words: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain {relation} {num_words} words."
+          - "Use {relation} {num_words} words in {alias}."
+          - "{alias} should be {relation} {num_words} words long."
+
+      num_sentences:
+        params:
+          num_sentences: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain {relation} {num_sentences} sentences."
+          - "{alias} should have {relation} {num_sentences} sentences."
+
+      word_count:
+        params:
+          count: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain {relation} {count} words."
+          - "Limit {alias} to {relation} {count} words."
+
+      paragraph:
+        params:
+          num_paragraphs: "int"
+        templates:
+          - "{alias} must consist of exactly {num_paragraphs} paragraphs."
+          - "Structure {alias} into {num_paragraphs} paragraphs separated by blank lines."
+
+      nth_paragraph_first_word:
+        params:
+          num_paragraphs: "int"
+          nth_paragraph: "int"
+          first_word: "str"
+        templates:
+          - "{alias} must have {num_paragraphs} paragraphs; the {nth_paragraph|ordinal} paragraph must begin with the word \"{first_word}\"."
+
+      # -------- keywords --------
+      keyword:
+        params:
+          keywords: "list_of_str"
+        templates:
+          - "{alias} must include the word(s): {keywords|join_quoted}."
+          - "{alias} is required to mention {keywords|join_quoted}."
+
+      forbidden_words:
+        params:
+          forbidden_words: "list_of_str"
+        templates:
+          - "{alias} must not contain any of: {forbidden_words|join_quoted}."
+          - "Do not use these words in {alias}: {forbidden_words|join_quoted}."
+
+      keyword_frequency:
+        params:
+          keyword: "str"
+          frequency: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must use the word \"{keyword}\" {relation} {frequency} times."
+
+      letter_frequency:
+        params:
+          letter: "str"
+          frequency: "int"
+          relation: "enum[eq|at_least|at_most]"
+        templates:
+          - "{alias} must contain the letter '{letter}' {relation} {frequency} times."
+
+      # -------- case --------
+      capital_letters:
+        params: {}
+        templates:
+          - "{alias} must be entirely in capital letters."
+          - "Write {alias} in ALL CAPS."
+
+      lowercase_letters:
+        params: {}
+        templates:
+          - "{alias} must be entirely in lowercase."
+          - "Write {alias} in lowercase only."
+
+      capital_word_frequency:
+        params:
+          capital_frequency: "int"
+          capital_relation: "enum[at_least|at_most]"
+        templates:
+          - "{alias} must contain {capital_relation} {capital_frequency} fully capitalized words."
+
+      # -------- punctuation / framing --------
+      comma:
+        params: {}
+        templates:
+          - "{alias} must not contain any commas."
+          - "Do not use commas in {alias}."
+
+      quotation:
+        params: {}
+        templates:
+          - "{alias} must be wrapped entirely in double quotes."
+          - "Enclose {alias} in double quotes."
+
+      end_checker:
+        params:
+          end_phrase: "str"
+        templates:
+          - "{alias} must end with the phrase \"{end_phrase}\"."
+
+      # -------- format markers (root-only; applied to whole response) --------
+      title:
+        params: {}
+        applies_at: [root_only]
+        templates:
+          - "{alias} must include a title wrapped in double angle brackets, like <<Title>>."
+
+      bullet_list:
+        params:
+          num_bullets: "int"
+        applies_at: [root_only]
+        templates:
+          - "{alias} must contain exactly {num_bullets} bullet points (using * or -)."
+
+      section_checker:
+        params:
+          section_spliter: "str"
+          num_sections: "int"
+        applies_at: [root_only]
+        templates:
+          - "{alias} must contain at least {num_sections} sections separated by '{section_spliter}'."
+
+      highlight_section:
+        params:
+          num_highlights: "int"
+        applies_at: [root_only]
+        templates:
+          - "{alias} must contain at least {num_highlights} highlighted passages wrapped in asterisks, like *this*."
+
+      postscript:
+        params:
+          postscript_marker: "str"
+        applies_at: [root_only]
+        templates:
+          - "{alias} must include a postscript starting with '{postscript_marker}'."
+
+      placeholder:
+        params:
+          num_placeholders: "int"
+        applies_at: [root_only]
+        templates:
+          - "{alias} must contain at least {num_placeholders} placeholders in square brackets, like [name]."
+
+      # -------- response-level meta (root only) --------
+      two_responses:
+        params: {}
+        applies_at: [root_only]
+        templates:
+          - "Produce two distinct responses separated by ******."
+
+      repeat_prompt:
+        params:
+          prompt_to_repeat: "str"
+        applies_at: [root_only]
+        templates:
+          - "First repeat the prompt verbatim, then answer it."
+
+      constrained_response:
+        params:
+          responses: "list_of_str?"
+        applies_at: [root_only]
+        templates:
+          - "Your answer must be exactly one of: {responses|join_quoted|default(My answer is yes / My answer is no / My answer is maybe)}."
+
+      json_format:
+        params: {}
+        applies_at: [root_only]
+        templates:
+          - "{alias} must be valid JSON."
+
+    elements: {}
+
+
+  # ==================================================================
+  # IDENTIFIER (terminal leaf — short identifier-like string)
+  # ==================================================================
+  identifier:
+    description: "Short identifier-like string (key name, label name). Not prose."
+    format_prompt: []
+    alias_root: ["the identifier", "the name"]
+
+    own_constraints:
+
+      string_length:
+        params:
+          min: "int?"
+          max: "int?"
+        templates:
+          - "{alias} must be between {min} and {max} characters."
+          - "Keep {alias} within {min}-{max} characters."
+
+      matches_regex:
+        params:
+          pattern: "str"
+        templates:
+          - "{alias} must match the pattern /{pattern}/."
+          - "{alias} must follow the format /{pattern}/."
+
+      starts_with:
+        params:
+          prefix: "str"
+        templates:
+          - "{alias} must start with \"{prefix}\"."
+
+      ends_with:
+        params:
+          suffix: "str"
+        templates:
+          - "{alias} must end with \"{suffix}\"."
+
+      contains:
+        params:
+          substring: "str"
+        templates:
+          - "{alias} must contain \"{substring}\"."
+
+      not_contains:
+        params:
+          substring: "str"
+        templates:
+          - "{alias} must not contain \"{substring}\"."
+
+      equals:
+        params:
+          expected: "str"
+        templates:
+          - "{alias} must be exactly \"{expected}\"."
+
+      value_in_set:
+        params:
+          values: "list_of_str"
+        templates:
+          - "{alias} must be one of: {values|join_quoted}."
+
+    elements: {}
+
+
+  # ==================================================================
+  # NUMBER (terminal leaf)
+  # ==================================================================
+  number:
+    description: "Numeric value (integer or float)."
+    format_prompt: []
+    alias_root: ["the number", "the numeric value"]
+
+    own_constraints:
+
+      numeric_range:
+        params:
+          min: "number?"
+          max: "number?"
+        templates:
+          - "{alias} must be between {min} and {max}."
+          - "Keep {alias} in the range [{min}, {max}]."
+          - "{alias} must lie between {min} and {max} (inclusive)."
+
+      equals:
+        params:
+          expected: "number"
+        templates:
+          - "{alias} must equal {expected}."
+
+      value_in_set:
+        params:
+          values: "list_of_number"
+        templates:
+          - "{alias} must be one of: {values|join_comma}."
+
+      integer_only:
+        params: {}
+        templates:
+          - "{alias} must be an integer."
+          - "{alias} must have no fractional part."
+
+      not_empty:
+        params: {}
+        templates:
+          - "{alias} must be present."
+
+    elements: {}
+
+
+  # ==================================================================
+  # BOOLEAN (terminal leaf)
+  # ==================================================================
+  boolean:
+    description: "Boolean value (true or false)."
+    format_prompt: []
+    alias_root: ["the boolean", "the flag"]
+
+    own_constraints:
+
+      equals:
+        params:
+          expected: "boolean"
+        templates:
+          - "{alias} must be {expected}."
+          - "Set {alias} to {expected}."
+
+      value_in_set:
+        params:
+          values: "list_of_boolean"
+        templates:
+          - "{alias} must be one of: {values|join_comma}."
+
+    elements: {}
+
+
+# =====================================================================
+# Nesting matrix — explicit view of what child_formats are allowed
+# (derived from formats.*.elements.*.child_formats; listed here for review)
+# =====================================================================
+nesting_matrix:
+  json.value:           [json, list, markdown, labeled, string, number, boolean]
+  json.each_array_item: [json, list, markdown, labeled, string, number, boolean]
+  json.each_key_name:   [identifier]
+  list.item:            [list, markdown, labeled, string, number, boolean]
+  markdown.section:     [json, list, markdown, labeled, string]
+  markdown.code_block:  [json, list, labeled, string]
+  markdown.heading:     [string]
+  labeled.body:         [json, list, markdown, labeled, string]
+  labeled.each_label:   [identifier]
+
+
+# =====================================================================
+# Numeric dimension coupling
+# (preserved from step3_scope_demo.yaml; used by sampler's budget check)
+# =====================================================================
+numeric_coupling:
+  constants:
+    chars_per_word:          4     # Brown Corpus ~4.7 — 4 conservative lower
+    words_per_sentence:      10    # ProWritingAid ~15-20 — 10 conservative
+    sentences_per_paragraph: 1     # physical
+
+  rules:
+    - {if: [words, sentences],       check: "words.hi >= sentences.lo * 10"}
+    - {if: [chars, words],           check: "chars.hi >= words.lo * 4"}
+    - {if: [sentences, paragraphs],  check: "sentences.hi >= paragraphs.lo * 1"}
+
+
+# =====================================================================
+# Parameter sampling ranges (for random generation)
+# =====================================================================
+param_ranges:
+  json_key_count:        [1, 6]
+  json_array_length:     [1, 10]
+  list_item_count:       [2, 10]
+  heading_count:         [1, 5]
+  heading_level:         [1, 4]
+  label_count:           [2, 5]
+  sentence_count:        [1, 10]
+  paragraph_count:       [1, 5]
+  word_count_item:       [3, 30]     # per-item / per-cell
+  word_count_section:    [20, 200]   # per-section / per-body
+  string_length_short:   [1, 50]
+  string_length_medium:  [10, 200]
+  keyword_per_scope:     [1, 3]
+  forbidden_per_scope:   [1, 3]
+
+
+# =====================================================================
+# IFEval canonical 25 — coverage map
+# (every ID in instructions_registry.py is covered by some format.constraint)
+# =====================================================================
+ifeval_coverage:
+  "keywords:existence":                              string.keyword
+  "keywords:frequency":                              string.keyword_frequency
+  "keywords:forbidden_words":                        string.forbidden_words
+  "keywords:letter_frequency":                       string.letter_frequency
+  "length_constraints:number_sentences":             string.num_sentences
+  "length_constraints:number_paragraphs":            string.paragraph
+  "length_constraints:number_words":                 string.num_words
+  "length_constraints:nth_paragraph_first_word":     string.nth_paragraph_first_word
+  "detectable_content:number_placeholders":          string.placeholder
+  "detectable_content:postscript":                   string.postscript
+  "detectable_format:number_bullet_lists":           string.bullet_list
+  "detectable_format:constrained_response":          string.constrained_response
+  "detectable_format:number_highlighted_sections":   string.highlight_section
+  "detectable_format:multiple_sections":             string.section_checker
+  "detectable_format:json_format":                   string.json_format
+  "detectable_format:title":                         string.title
+  "combination:two_responses":                       string.two_responses
+  "combination:repeat_prompt":                       string.repeat_prompt
+  "startend:end_checker":                            string.end_checker
+  "change_case:capital_word_frequency":              string.capital_word_frequency
+  "change_case:english_capital":                     string.capital_letters
+  "change_case:english_lowercase":                   string.lowercase_letters
+  "punctuation:no_comma":                            string.comma
+  "startend:quotation":                              string.quotation
